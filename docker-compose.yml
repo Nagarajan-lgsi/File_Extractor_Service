@@ -1,0 +1,40 @@
+
+services:
+  archive_db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB:       archive_service_db
+      POSTGRES_USER:     archive_service_user
+      POSTGRES_PASSWORD: Secur3_Arch1v3_2026!
+    volumes:
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - db_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U archive_service_user -d archive_service_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    ports:
+      - "8081:8080"
+    environment:
+      DB_HOST:     archive_db
+      DB_PORT:     5432
+      DB_NAME:     archive_service_db
+      DB_USER:     archive_service_user
+      DB_PASSWORD: Secur3_Arch1v3_2026!
+      DB_TABLE:    archive_matches
+      JOBS_TABLE:  archive_jobs
+      CONCURRENCY: ${CONCURRENCY:-4}
+      PORT:        8080
+    depends_on:
+      archive_db:
+        condition: service_healthy
+    restart: on-failure
+
+volumes:
+  db_data:
