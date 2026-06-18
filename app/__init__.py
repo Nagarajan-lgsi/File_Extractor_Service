@@ -1,14 +1,13 @@
-"""Flask application factory."""
-
 import logging
 import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Flask
+from flask import Flask, jsonify
+from werkzeug.exceptions import HTTPException
 
-from app.config import CONCURRENCY, MAX_UPLOAD_BYTES
-from app.database import _session_factory, engine
+from app.config import CONCURRENCY, DATABASE_URL, MAX_UPLOAD_BYTES
+from app.database import db, getEngine
 from app.routes import bp
 
 logging.basicConfig(
@@ -17,44 +16,65 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
+# Global reference to flask_app for signal handler to avoid inline function closures
+_flask_app_for_shutdown: Flask | None = None
 
-def create_app() -> Flask:
-    """Create and configure the Flask application.
 
-    Returns:
-        A configured Flask instance with the API blueprint registered
-        and a bounded ``ThreadPoolExecutor`` attached as ``app.executor``.
-    """
+def handleShutdown(signum, frame):  # noqa: ARG001
+    global _flask_app_for_shutdown
+    if _flask_app_for_shutdown is None:
+        return
+    log.info("Shutdown signal received — draining in-flight jobs …")
+    _flask_app_for_shutdown.executor.shutdown(wait=True)
+
+    with _flask_app_for_shutdown.app_context():
+        db.session.remove()
+        engine = getEngine()
+        if engine is not None:
+            engine.dispose()
+    sys.exit(0)
+
+
+def handleHttpException(e):
+    return jsonify({"error": e.description}), e.code
+
+
+def handleException(e):
+    if isinstance(e, HTTPException):
+        return jsonify({"error": e.description}), e.code
+    log.exception("Unhandled server exception")
+    return jsonify({"error": "Internal Server Error"}), 500
+
+
+def createApp() -> Flask:
+    global _flask_app_for_shutdown
     flask_app = Flask(__name__)
 
-    # Enforce a maximum upload size to prevent resource exhaustion.
     flask_app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 
-    # CONCURRENCY & BOUNDED RESOURCE USAGE:
-    # A bounded thread pool runs extraction jobs concurrently. 
-    # The pool size (max_workers) is restricted to CONCURRENCY (based on CPU count + 4)
-    # to prevent CPU exhaustion and thread starvation under heavy concurrent load.
+    flask_app.config["SQLALCHEMY_DATABASE_URI"] = DATABASE_URL
+    flask_app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "pool_size": CONCURRENCY + 2,
+        "max_overflow": 3,
+        "pool_pre_ping": True,
+        "pool_recycle": 3600,
+        "pool_timeout": 30,
+    }
+    db.init_app(flask_app)
+
     flask_app.executor = ThreadPoolExecutor(max_workers=CONCURRENCY)
 
     flask_app.register_blueprint(bp)
 
-    _register_shutdown_handler(flask_app)
+    # Register error handlers
+    flask_app.register_error_handler(HTTPException, handleHttpException)
+    flask_app.register_error_handler(Exception, handleException)
+
+    # Register shutdown signals
+    _flask_app_for_shutdown = flask_app
+    signal.signal(signal.SIGTERM, handleShutdown)
+    signal.signal(signal.SIGINT, handleShutdown)
 
     log.info("App created (CONCURRENCY=%d)", CONCURRENCY)
     return flask_app
 
-
-def _register_shutdown_handler(flask_app: Flask) -> None:
-    """Register SIGTERM/SIGINT handlers for graceful shutdown."""
-
-    def handle_shutdown(signum, frame):  # noqa: ARG001
-        log.info("Shutdown signal received — draining in-flight jobs …")
-        flask_app.executor.shutdown(wait=True)
-
-        _session_factory.remove()
-        if engine is not None:
-            engine.dispose()
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, handle_shutdown)
-    signal.signal(signal.SIGINT, handle_shutdown)

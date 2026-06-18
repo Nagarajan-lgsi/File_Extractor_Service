@@ -1,34 +1,9 @@
-"""
-archive-extractor launcher
-==========================
-Self-contained Python launcher compiled to a single Windows EXE via PyInstaller.
-
-Usage
------
-  archive-extractor.exe                     # Docker Compose mode (default)
-  archive-extractor.exe --mode compose      # Same as above
-  archive-extractor.exe --mode standalone   # Standalone Docker container
-  archive-extractor.exe --help              # Show this help
-
-Modes
------
-  compose (default):
-      Runs `docker-compose up --build -d` in the project directory.
-      App is exposed on port 8081, Postgres on port 5433.
-
-  standalone:
-      Runs `docker build` then `docker run` with environment variables
-      read from the .env file. App is exposed on port 8080.
-"""
-
 import argparse
 import os
 import subprocess
 import sys
 
-# ---------------------------------------------------------------------------
 # Locate the project root (same folder as the compiled EXE, or script dir)
-# ---------------------------------------------------------------------------
 if getattr(sys, "frozen", False):
     # Running as compiled .exe — find the project root (parent of dist/)
     EXE_DIR = os.path.dirname(sys.executable)
@@ -38,14 +13,16 @@ else:
 
 
 def run(cmd: list[str], cwd: str = PROJECT_ROOT) -> int:
-    """Run a subprocess, streaming output to the terminal. Return exit code."""
     print(f"\n>>> {' '.join(cmd)}\n", flush=True)
-    result = subprocess.run(cmd, cwd=cwd)
-    return result.returncode
+    try:
+        result = subprocess.run(cmd, cwd=cwd)
+        return result.returncode
+    except Exception as exc:
+        print(f"[ERROR] Failed to execute command {' '.join(cmd)}: {exc}", file=sys.stderr)
+        return -1
 
 
-def deploy_compose(concurrency: int | None = None) -> None:
-    """Build images and start services via Docker Compose."""
+def deployCompose(concurrency: int | None = None) -> None:
     print("=" * 60)
     print("  Archive Extractor — Docker Compose Mode")
     print("  App   → http://localhost:8081")
@@ -66,8 +43,7 @@ def deploy_compose(concurrency: int | None = None) -> None:
     run(["docker-compose", "logs", "-f"])
 
 
-def deploy_standalone(concurrency: int | None = None) -> None:
-    """Build the Docker image and run a standalone container."""
+def deployStandalone(concurrency: int | None = None) -> None:
     print("=" * 60)
     print("  Archive Extractor — Standalone Docker Mode")
     print("  App   → http://localhost:8080")
@@ -128,9 +104,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "standalone":
-        deploy_standalone(concurrency=args.concurrency)
+        deployStandalone(concurrency=args.concurrency)
     else:
-        deploy_compose(concurrency=args.concurrency)
+        deployCompose(concurrency=args.concurrency)
+
 
 
 if __name__ == "__main__":

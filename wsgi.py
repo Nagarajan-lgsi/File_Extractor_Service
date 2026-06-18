@@ -1,9 +1,7 @@
-"""Application entry point."""
-
-from app import create_app
+from app import createApp
 from app.config import PORT
 
-application = create_app()
+application = createApp()
 
 if __name__ == "__main__":
     application.run(host="0.0.0.0", port=PORT)

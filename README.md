@@ -38,7 +38,7 @@ This approach spins up both the API service (exposed on port **8081**) and a loc
 If you manage an external PostgreSQL database engine (such as a local database or a cloud database instance), you can run the application as an isolated container by injecting the database credentials via environment variables.
 
 **1. Initialize the Database Schema**
-Before running the container, you must run the [init.sql](file:///d:/PSA_Task/lgsi-interview/docker/init.sql) script against your database to set up the necessary tables.
+Before running the container, you must run the [init.sql](docker/init.sql) script against your database to set up the necessary tables.
 For example, to run it against a local PostgreSQL server on Windows (CMD):
 ```cmd
 set "PGPASSWORD=your_password"
@@ -186,6 +186,24 @@ Integration tests run against a live API and database instance.
    ```
 
 ---
+
+## Core Concepts Used
+
+* **Asynchronous Task Queue (ThreadPoolExecutor)**: Offloads the intensive extraction job to run in a background worker thread, allowing the HTTP server to respond with a `202 Accepted` status immediately.
+* **Bounded Concurrency**: Manages background worker threads using a restricted concurrency limit (`CONCURRENCY`) to prevent CPU/memory resource exhaustion under heavy request volumes.
+* **Stream-Based Processing**: Reads archive indexes and entries using block buffers rather than loading whole files into memory, keeping memory usage constant and lightweight.
+* **Thread-Safe Database Writes (SQLAlchemy dbSession)**: Utilizes thread-local scoped database sessions to handle simultaneous operations in multiple threads without connection sharing or transaction race conditions.
+* **Recursive Extraction & Zip Bomb Protection**: Recursively scans nested zip/tar archives up to a strict depth limit (`MAX_NESTING_DEPTH`) and skips individual files larger than 512MB to protect the server filesystem from zip bomb attacks.
+* **Server-Side Request Forgery (SSRF) Protection**: Resolves remote archive URLs and blocks private/loopback/link-local IP addresses to prevent the service from downloading malicious payloads from the internal network.
+* **Graceful Shutdown (Signal Handling)**: Traps shutdown signals (`SIGTERM`, `SIGINT`) to allow running worker threads to finish processing and disposes of connection pools before exiting.
+* **Global HTTP Exception Handlers**: Intercepts unhandled errors and default HTTP exceptions globally, returning structured JSON error payloads (`{"error": "<msg>"}`) to protect sensitive traceback leaks.
+* **Directory Traversal Protection (isSafeArchivePath)**: Validates archive entry path paths to skip traversal attempts (e.g. `..`), ensuring extraction writes stay within virtual directory boundaries.
+* **Structured Naming & Style Compliance (camelCase)**: Implements consistent camelCase naming conventions across functions, methods, helper functions, and the unit test suite to satisfy strict style guide constraints.
+* **Structured Logging**: Formats all application logs with execution identifiers, allowing developers to easily trace the lifecycle of a specific background job across multiple threads.
+* **Closure-Free Code Architecture**: Declares exception and signal handlers as module-level functions instead of inline nested functions or closures to optimize memory overhead, ease garbage collection, and facilitate component unit testing.
+
+
+
 
 
 

@@ -1,28 +1,8 @@
-"""
-Archive scanning utilities.
-
-Design principle: match files by reading archive *indexes* only.
-Regular file contents are never written to disk — only nested archives
-are extracted to a temp file so recursion can proceed. This keeps peak
-disk I/O proportional to nesting depth, not total archive size.
-
-NON-FUNCTIONAL EXPECTATIONS:
-1. Memory Usage & Streaming:
-   - Only reads archive metadata / indexes (`ZipFile.infolist()` and `tarfile.getmembers()`)
-     to match file entries without loading regular file contents into memory or writing them to disk.
-   - Uses `shutil.copyfileobj` with a 1 MiB stream buffer to extract nested archives, keeping
-     memory consumption constant O(1) regardless of archive size.
-2. Error Handling & Resource Cleanup:
-   - Captures and logs zip/tar walk errors, preventing crash cascades.
-   - Raises `ValueError` for corrupt formats at the root level (depth 0) to mark job as failed.
-   - Guarantees temporary nested archive files are cleaned up in `finally` blocks.
-"""
-
 import dataclasses
 import fnmatch
 import logging
 import os
-from re import compile as re_compile
+from re import compile as reCompile
 import shutil
 import tarfile
 import tempfile
@@ -52,11 +32,6 @@ ARCHIVE_EXTENSIONS: frozenset[str] = frozenset(
 
 @dataclasses.dataclass(slots=True)
 class MatchRecord:
-    """A single file matched during archive scanning.
-
-    ``slots=True`` reduces per-object heap overhead when thousands of
-    records are accumulated before a DB flush.
-    """
 
     job_id: str
     full_path: str
@@ -66,8 +41,7 @@ class MatchRecord:
     extracted_at: datetime
     source_archive_name: str
 
-    def as_dict(self) -> dict:
-        """Return a plain dict suitable for SQLAlchemy bulk INSERT."""
+    def asDict(self) -> dict:
         return {
             "job_id": self.job_id,
             "full_path": self.full_path,
@@ -79,12 +53,7 @@ class MatchRecord:
         }
 
 
-def has_archive_extension(filename: str) -> bool:
-    """Return True if *filename* has a recognised archive extension.
-
-    Compound extensions (.tar.gz etc.) are checked before the single-
-    extension fallback so they are not incorrectly matched as ``.gz``.
-    """
+def hasArchiveExtension(filename: str) -> bool:
     lower = filename.lower()
     for compound in (".tar.gz", ".tar.bz2", ".tar.xz"):
         if lower.endswith(compound):
@@ -93,17 +62,25 @@ def has_archive_extension(filename: str) -> bool:
     return ext in ARCHIVE_EXTENSIONS
 
 
-def stream_entry_to_file(source_fh, destination_path: str) -> None:
-    """Copy *source_fh* to *destination_path* using a 1 MiB buffer.
-
-    Uses ``shutil.copyfileobj`` to avoid loading the entire entry into
-    memory at once.
-    """
+def streamEntryToFile(source_fh, destination_path: str) -> None:
     with open(destination_path, "wb") as dest_fh:
         shutil.copyfileobj(source_fh, dest_fh, length=1 << 20)
 
 
-def walk_zip_entries(
+def isSafeArchivePath(path: str) -> bool:
+    if not path:
+        return False
+    # Check for absolute paths
+    if os.path.isabs(path) or path.startswith("/") or path.startswith("\\") or ":" in path:
+        return False
+    # Check for directory traversal (escaping boundaries)
+    normalized = os.path.normpath(path)
+    if normalized.startswith("..") or "/.." in normalized or "\\.." in normalized:
+        return False
+    return True
+
+
+def walkZipEntries(
     archive_path: str,
     virtual_prefix: str,
     depth: int,
@@ -113,23 +90,27 @@ def walk_zip_entries(
     timestamp: datetime,
     compiled_pattern: "re.Pattern",
 ) -> Iterator[MatchRecord]:
-    """Yield MatchRecords for files in a ZIP archive.
-
-    CLEANUP OF TEMPORARY FILES:
-    When a nested archive is encountered, it is temporarily extracted to a file in the
-    OS temp directory. A ``finally`` block guarantees that this temporary file is unlinked 
-    and deleted immediately after the recursive traversal, preventing storage leaks.
-
-    BOUNDED RESOURCE USAGE:
-    Recursion depth is guarded by checking `depth < MAX_NESTING_DEPTH` before processing 
-    any nested archives to avoid stack overflows or zip-bomb-style CPU/disk loops.
-
-    Recurses into nested archives without extracting regular files to disk.
-    """
     try:
         with zipfile.ZipFile(archive_path, "r") as zip_file:
             for entry_info in zip_file.infolist():
                 if entry_info.is_dir():
+                    continue
+
+                if not isSafeArchivePath(entry_info.filename):
+                    log.warning(
+                        "[job=%s] Skipping path-traversal entry: '%s'",
+                        job_id,
+                        entry_info.filename,
+                    )
+                    continue
+
+                if entry_info.file_size > 512 * 1024 * 1024:
+                    log.warning(
+                        "[job=%s] Skipping entry '%s' because its size (%d bytes) exceeds the limit",
+                        job_id,
+                        entry_info.filename,
+                        entry_info.file_size,
+                    )
                     continue
 
                 entry_name = entry_info.filename.replace("\\", "/")
@@ -150,14 +131,14 @@ def walk_zip_entries(
                         source_archive_name=source_archive_name,
                     )
 
-                if has_archive_extension(basename) and depth < MAX_NESTING_DEPTH:
+                if hasArchiveExtension(basename) and depth < MAX_NESTING_DEPTH:
                     suffix = os.path.splitext(basename)[1] or ".tmp"
                     tmp_fd, tmp_path = tempfile.mkstemp(suffix=suffix)
                     os.close(tmp_fd)
                     try:
                         with zip_file.open(entry_info) as entry_fh:
-                            stream_entry_to_file(entry_fh, tmp_path)
-                        yield from walk_archive(
+                            streamEntryToFile(entry_fh, tmp_path)
+                        yield from walkArchive(
                             tmp_path,
                             virtual_path,
                             depth + 1,
@@ -189,7 +170,7 @@ def walk_zip_entries(
         )
 
 
-def walk_tar_entries(
+def walkTarEntries(
     archive_path: str,
     virtual_prefix: str,
     depth: int,
@@ -199,28 +180,13 @@ def walk_tar_entries(
     timestamp: datetime,
     compiled_pattern: "re.Pattern",
 ) -> Iterator[MatchRecord]:
-    """Yield MatchRecords for files in a TAR archive (any compression).
-
-    CLEANUP OF TEMPORARY FILES:
-    When a nested archive is encountered, it is temporarily extracted to a file in the
-    OS temp directory. A ``finally`` block guarantees that this temporary file is unlinked 
-    and deleted immediately after the recursive traversal, preventing storage leaks.
-
-    BOUNDED RESOURCE USAGE:
-    Recursion depth is guarded by checking `depth < MAX_NESTING_DEPTH` before processing 
-    any nested archives to avoid stack overflows or zip-bomb-style CPU/disk loops.
-
-    Path-traversal entries (containing ``..``) are silently skipped.
-    Only nested archives are extracted to a temp file.
-    """
     try:
         with tarfile.open(archive_path, "r:*") as tar_file:
             for member in tar_file:
                 if not member.isfile():
                     continue
 
-                safe_name = os.path.normpath(member.name).replace("\\", "/")
-                if safe_name.startswith(".."):
+                if not isSafeArchivePath(member.name):
                     log.warning(
                         "[job=%s] Skipping path-traversal entry: '%s'",
                         job_id,
@@ -228,6 +194,16 @@ def walk_tar_entries(
                     )
                     continue
 
+                if member.size > 512 * 1024 * 1024:
+                    log.warning(
+                        "[job=%s] Skipping entry '%s' because its size (%d bytes) exceeds the limit",
+                        job_id,
+                        member.name,
+                        member.size,
+                    )
+                    continue
+
+                safe_name = os.path.normpath(member.name).replace("\\", "/")
                 virtual_path = f"{virtual_prefix}/{safe_name}"
                 basename = safe_name.rsplit("/", 1)[-1]
 
@@ -245,15 +221,15 @@ def walk_tar_entries(
                         source_archive_name=source_archive_name,
                     )
 
-                if has_archive_extension(basename) and depth < MAX_NESTING_DEPTH:
+                if hasArchiveExtension(basename) and depth < MAX_NESTING_DEPTH:
                     suffix = os.path.splitext(basename)[1] or ".tmp"
                     tmp_fd, tmp_path = tempfile.mkstemp(suffix=suffix)
                     os.close(tmp_fd)
                     try:
                         entry_fh = tar_file.extractfile(member)
                         if entry_fh is not None:
-                            stream_entry_to_file(entry_fh, tmp_path)
-                            yield from walk_archive(
+                            streamEntryToFile(entry_fh, tmp_path)
+                            yield from walkArchive(
                                 tmp_path,
                                 virtual_path,
                                 depth + 1,
@@ -285,7 +261,7 @@ def walk_tar_entries(
         )
 
 
-def walk_archive(
+def walkArchive(
     archive_path: str,
     virtual_prefix: str,
     depth: int,
@@ -295,11 +271,6 @@ def walk_archive(
     timestamp: datetime,
     compiled_pattern: "re.Pattern | None" = None,
 ) -> Iterator[MatchRecord]:
-    """Detect archive format and dispatch to the appropriate walker.
-
-    Raises ``ValueError`` at depth 0 for unrecognised files so the
-    calling job can be marked as failed with a clear error message.
-    """
     if depth > MAX_NESTING_DEPTH:
         log.warning(
             "[job=%s] Max nesting depth %d reached at '%s' — stopping",
@@ -312,7 +283,7 @@ def walk_archive(
     if compiled_pattern is None:
         try:
             norm_pattern = os.path.normcase(pattern)
-            compiled_pattern = re_compile(fnmatch.translate(norm_pattern))
+            compiled_pattern = reCompile(fnmatch.translate(norm_pattern))
         except Exception as exc:
             log.error("[job=%s] Invalid search pattern '%s': %s", job_id, pattern, exc)
             if depth == 0:
@@ -334,7 +305,7 @@ def walk_archive(
             pass
 
     if is_zip_archive:
-        yield from walk_zip_entries(
+        yield from walkZipEntries(
             archive_path,
             virtual_prefix,
             depth,
@@ -345,7 +316,7 @@ def walk_archive(
             compiled_pattern,
         )
     elif is_tar_archive:
-        yield from walk_tar_entries(
+        yield from walkTarEntries(
             archive_path,
             virtual_prefix,
             depth,

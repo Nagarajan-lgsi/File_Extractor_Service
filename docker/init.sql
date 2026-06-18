@@ -1,14 +1,4 @@
--- DDL Schema for Archive File Extractor Service
---
--- Run automatically by PostgreSQL container on first start via
--- docker-entrypoint-initdb.d, or manually: psql -U <user> -d <db> -f init.sql
---
--- COMPLIANCE WITH DATABASE STORAGE REQUIREMENTS:
--- 1. `archive_jobs`: Stores job metadata (id, status, submitted_at, completed_at, error, matches).
--- 2. `archive_matches`: Stores metadata for each matching file.
---    - Keeps `job_id` referencing `archive_jobs` with ON DELETE CASCADE to automatically clean up matches when jobs are deleted.
---    - Stores `full_path` (supporting nested chain), `file_name`, `size`, `nesting_depth`, `extracted_at`, and `source_archive_name`.
---    - Indexes `job_id` to optimize query/pagination performance.
+-- Schema for Archive File Extractor Service
 
 CREATE TABLE IF NOT EXISTS archive_jobs (
     id           VARCHAR(36)  PRIMARY KEY,

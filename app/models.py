@@ -1,23 +1,3 @@
-"""ORM models: Job and ExtractedFile.
-
-COMPLIANCE WITH DATABASE STORAGE REQUIREMENTS:
-1. Job model tracks background execution progress:
-   - id: Unique UUID for the extraction job
-   - status: State of execution (pending, running, completed, failed)
-   - submitted_at: Timestamp when the job was submitted
-   - completed_at: Timestamp when execution finished (null if pending/running)
-   - error: Logs failure root causes (null if success)
-   - matches: Running count of total matches discovered
-2. ExtractedFile model stores metadata for every matching file:
-   - job_id: Foreign Key linking to the extraction job with ON DELETE CASCADE
-   - full_path: Virtual file path with nesting chain (e.g. outer.zip/inner.tar/file.json)
-   - file_name: Base name of the matching file
-   - size: BigInteger representation of the file size in bytes
-   - nesting_depth: Depth level of the archive traversal
-   - extracted_at: Timestamp when extraction matching occurred
-   - source_archive_name: Base name of the root source archive
-"""
-
 from sqlalchemy import (BigInteger, Column, DateTime, ForeignKey, Integer,
                         String, Text)
 from sqlalchemy.orm import relationship
@@ -27,7 +7,6 @@ from app.database import Base
 
 
 class Job(Base):
-    """Represents a single extraction job submitted by a client."""
 
     __tablename__ = JOBS_TABLE
 
@@ -48,7 +27,6 @@ class Job(Base):
 
 
 class ExtractedFile(Base):
-    """Represents a single file matched within an extraction job."""
 
     __tablename__ = DB_TABLE
 

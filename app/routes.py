@@ -1,18 +1,8 @@
-"""Flask Blueprint — all HTTP route handlers.
-
-NON-FUNCTIONAL EXPECTATIONS:
-1. Clear Error Handling:
-   - Returns appropriate HTTP status codes (400 for bad request/invalid URLs/missing patterns, 
-     404 for missing jobs, 500/503 for database failures).
-   - Prevents resource leaks by unlinking temp files in try-except/finally blocks.
-   - Hides database details/internal credentials from client-facing error payloads.
-2. Structured Logging:
-   - Uses `[job=%s]` prefix format for all job-related logs, enabling easy tracing and
-     troubleshooting of background executions.
-"""
-
+import ipaddress
 import logging
 import os
+import re
+import socket
 import tempfile
 import time
 import uuid
@@ -25,41 +15,87 @@ import requests
 from sqlalchemy import select, text
 
 from app.config import DEFAULT_PAGE_LIMIT
-from app.database import db_session, engine
+from app.database import dbSession, getEngine
 from app.models import ExtractedFile, Job
-from app.tasks import process_extraction_job
+from app.tasks import processExtractionJob
 
 log = logging.getLogger(__name__)
 
 bp = Blueprint("api", __name__)
 
-# Only http/https URLs are accepted for archive_url to prevent SSRF.
 _SAFE_URL_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 
 
-def _is_valid_archive_url(url: str) -> bool:
-    """Return True only if *url* uses an allowed scheme and has a host."""
+def isValidJobId(job_id: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z0-9_-]{1,36}$", job_id))
+
+
+def isSafeHost(host: str) -> bool:
     try:
-        parsed = urlparse(url)
-        return parsed.scheme in _SAFE_URL_SCHEMES and bool(parsed.netloc)
+        addr_infos = socket.getaddrinfo(host, None)
+        for _, _, _, _, sockaddr in addr_infos:
+            ip_str = sockaddr[0]
+            if "%" in ip_str:
+                ip_str = ip_str.split("%", 1)[0]
+            ip = ipaddress.ip_address(ip_str)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+            ):
+                return False
+        return True
     except Exception:
         return False
 
 
-@bp.route("/health", methods=["GET"])
-def health_check():
-    """Liveness and readiness probe.
+def isValidArchiveUrl(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in _SAFE_URL_SCHEMES or not parsed.netloc:
+            return False
+        host = parsed.hostname
+        if not host:
+            return False
+        return isSafeHost(host)
+    except Exception:
+        return False
 
-    Returns 200 if the database responds to a ping, 503 otherwise.
-    Does not expose internal error details to the caller.
-    """
+
+def parseIntArg(name: str, default_val: int, min_val: int | None = None, max_val: int | None = None) -> tuple[int, tuple | None]:
+    val_raw = request.args.get(name)
+    if val_raw is None:
+        return default_val, None
+    try:
+        val = int(val_raw)
+        if min_val is not None and val < min_val:
+            limit_word = "non-negative" if min_val == 0 else "positive" if min_val == 1 else f"at least {min_val}"
+            return 0, (
+                jsonify({"error": f"{name.capitalize()} must be a {limit_word} integer"}),
+                HTTPStatus.BAD_REQUEST,
+            )
+        if max_val is not None and val > max_val:
+            val = max_val
+        return val, None
+    except ValueError:
+        return 0, (
+            jsonify({"error": f"{name.capitalize()} must be a valid integer"}),
+            HTTPStatus.BAD_REQUEST,
+        )
+
+
+@bp.route("/health", methods=["GET"])
+def healthCheck():
+    engine = getEngine()
     if engine is None:
         return (
             jsonify({"status": "unhealthy", "error": "No database engine"}),
             HTTPStatus.SERVICE_UNAVAILABLE,
         )
     try:
-        with db_session() as session:
+        with dbSession() as session:
             session.execute(text("SELECT 1"))
         active_threads = len(current_app.executor._threads)
         return (
@@ -83,24 +119,7 @@ def health_check():
 
 
 @bp.route("/extractions", methods=["POST"])
-def submit_extraction():
-    """Submit a new archive extraction job (non-blocking).
-
-    ASYNCHRONOUS JOB PROCESSING:
-    Submitting a job does not block the HTTP request. The archive is stored as a temp 
-    file, a 'pending' Job record is created in the database, and the extraction is 
-    submitted to a background worker pool (`ThreadPoolExecutor`). The endpoint returns
-    a 202 ACCEPTED status code immediately with a UUID (`job_id`). The client can query
-    job progress at the status endpoint.
-
-    Accepts ``multipart/form-data`` with:
-
-    - ``archive``: uploaded file (preferred — no outbound network needed)
-    - ``archive_url``: HTTP/HTTPS URL (convenience for scripted pipelines)
-    - ``pattern``: glob string, required (e.g. ``**/*.json``)
-
-    Returns 202 Accepted with ``{"job_id": "<uuid>"}``.
-    """
+def submitExtraction():
     pattern = request.form.get("pattern", "").strip()
     if not pattern:
         return (
@@ -117,7 +136,7 @@ def submit_extraction():
             HTTPStatus.BAD_REQUEST,
         )
 
-    if archive_url and not _is_valid_archive_url(archive_url):
+    if archive_url and not isValidArchiveUrl(archive_url):
         return (
             jsonify({"error": "archive_url must be a valid http/https URL"}),
             HTTPStatus.BAD_REQUEST,
@@ -126,7 +145,7 @@ def submit_extraction():
     job_id = str(uuid.uuid4())
 
     try:
-        with db_session() as session:
+        with dbSession() as session:
             session.add(
                 Job(
                     id=job_id,
@@ -142,35 +161,37 @@ def submit_extraction():
             HTTPStatus.INTERNAL_SERVER_ERROR,
         )
 
-    # Save archive to a temp file; the worker deletes it after processing.
-    tmp_fd, tmp_path = tempfile.mkstemp()
-    os.close(tmp_fd)
 
+    tmp_path = None
     try:
+        tmp_fd, tmp_path = tempfile.mkstemp()
+        os.close(tmp_fd)
         if archive_file:
             source_name = os.path.basename(archive_file.filename) or "uploaded_archive"
             archive_file.save(tmp_path)
         else:
             parsed_url = urlparse(archive_url)
             source_name = os.path.basename(parsed_url.path) or "downloaded_archive"
-            response = requests.get(archive_url, timeout=30, stream=True)
-            response.raise_for_status()
-            with open(tmp_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=1 << 20):
-                    if chunk:
-                        f.write(chunk)
+            with requests.get(archive_url, timeout=30, stream=True) as response:
+                response.raise_for_status()
+                with open(tmp_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=1 << 20):
+                        if chunk:
+                            f.write(chunk)
     except Exception as exc:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return (
             jsonify({"error": f"Failed to read archive: {exc}"}),
             HTTPStatus.BAD_REQUEST,
         )
 
+    app = current_app._get_current_object()
     current_app.executor.submit(
-        process_extraction_job, job_id, tmp_path, source_name, pattern
+        processExtractionJob, app, job_id, tmp_path, source_name, pattern
     )
     log.info(
         "[job=%s] Queued — pattern='%s' source='%s'",
@@ -182,15 +203,12 @@ def submit_extraction():
 
 
 @bp.route("/extractions/<job_id>", methods=["GET"])
-def get_job_status(job_id: str):
-    """Return status and summary for a single extraction job.
+def getJobStatus(job_id: str):
+    if not isValidJobId(job_id):
+        return jsonify({"error": "Job not found"}), HTTPStatus.NOT_FOUND
 
-    ASYNCHRONOUS JOB STATUS QUERY:
-    Provides progress querying for asynchronously running background jobs. Clients poll 
-    this endpoint to check job state (pending, running, completed, failed) and matches.
-    """
     try:
-        with db_session() as session:
+        with dbSession() as session:
             job = session.get(Job, job_id)
     except Exception:
         log.exception("DB error fetching job status for job_id=%s", job_id)
@@ -218,18 +236,20 @@ def get_job_status(job_id: str):
 
 
 @bp.route("/extractions/<job_id>/results", methods=["GET"])
-def get_job_results(job_id: str):
-    """Return a paginated list of matched files for a job.
+def getJobResults(job_id: str):
+    if not isValidJobId(job_id):
+        return jsonify({"error": "Job not found"}), HTTPStatus.NOT_FOUND
 
-    Query parameters:
-        limit (int): Max results per page (default 10).
-        offset (int): Number of rows to skip (default 0).
-    """
-    page_limit = request.args.get("limit", DEFAULT_PAGE_LIMIT, type=int)
-    page_offset = request.args.get("offset", 0, type=int)
+    page_limit, err = parseIntArg("limit", DEFAULT_PAGE_LIMIT, min_val=1, max_val=100)
+    if err:
+        return err
+
+    page_offset, err = parseIntArg("offset", 0, min_val=0)
+    if err:
+        return err
 
     try:
-        with db_session() as session:
+        with dbSession() as session:
             stmt = (
                 select(ExtractedFile)
                 .where(ExtractedFile.job_id == job_id)
