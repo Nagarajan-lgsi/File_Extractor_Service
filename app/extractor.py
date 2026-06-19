@@ -2,6 +2,7 @@ import dataclasses
 import fnmatch
 import logging
 import os
+import re
 from re import compile as reCompile
 import shutil
 import tarfile
@@ -88,7 +89,7 @@ def walkZipEntries(
     job_id: str,
     source_archive_name: str,
     timestamp: datetime,
-    compiled_pattern: "re.Pattern",
+    compiled_pattern: re.Pattern,
 ) -> Iterator[MatchRecord]:
     try:
         with zipfile.ZipFile(archive_path, "r") as zip_file:
@@ -178,7 +179,7 @@ def walkTarEntries(
     job_id: str,
     source_archive_name: str,
     timestamp: datetime,
-    compiled_pattern: "re.Pattern",
+    compiled_pattern: re.Pattern,
 ) -> Iterator[MatchRecord]:
     try:
         with tarfile.open(archive_path, "r:*") as tar_file:
@@ -269,7 +270,7 @@ def walkArchive(
     job_id: str,
     source_archive_name: str,
     timestamp: datetime,
-    compiled_pattern: "re.Pattern | None" = None,
+    compiled_pattern: re.Pattern | None = None,
 ) -> Iterator[MatchRecord]:
     if depth > MAX_NESTING_DEPTH:
         log.warning(

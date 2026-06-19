@@ -2,6 +2,7 @@ import logging
 import signal
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
 
 from flask import Flask, jsonify
 from werkzeug.exceptions import HTTPException
@@ -43,7 +44,7 @@ def handleException(e):
     if isinstance(e, HTTPException):
         return jsonify({"error": e.description}), e.code
     log.exception("Unhandled server exception")
-    return jsonify({"error": "Internal Server Error"}), 500
+    return jsonify({"error": "Internal Server Error"}), HTTPStatus.INTERNAL_SERVER_ERROR
 
 
 def createApp() -> Flask:

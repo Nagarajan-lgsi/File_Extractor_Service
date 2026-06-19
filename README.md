@@ -92,6 +92,7 @@ curl.exe -X POST http://localhost:8081/extractions -F "archive=@.\tests\fixtures
 ```
 
 **Variant B: Remote URL Target**
+*(Note: Replace the placeholder URL below with a real remote archive URL when testing)*
 ```cmd
 curl.exe -X POST http://localhost:8081/extractions -F "archive_url=https://example.com/archive.zip" -F "pattern=*.json"
 ```
@@ -160,30 +161,30 @@ curl.exe "http://localhost:8081/extractions/4d074e47-9263-4175-8757-b081fed1ccd0
 ## Testing and Verification
 
 ### 1. Setup Environment
-Before running any tests, prepare your virtual environment and install the required dependencies:
+Before running any tests, prepare your virtual environment, initialize your environment variables configuration, and install the required dependencies:
 ```cmd
+copy .env.example .env
 python -m venv venv
 venv\Scripts\pip install -r requirements.txt
 ```
 
-### 2. Running Unit Tests
-Unit tests use mocked database sessions and do not require Docker or an active database instance.
+### 2. Running Tests
+You can execute the test suite using a single command:
 ```cmd
 venv\Scripts\pytest
 ```
 
-### 3. Running Integration Tests
-Integration tests run against a live API and database instance.
-
-1. **Spin up the Docker Compose stack** (this starts the app on port `8081` and PostgreSQL on port `5433`):
-   ```cmd
-   docker-compose up -d
-   ```
-2. **Execute the tests**:
-   When the Docker containers are active and healthy, running `pytest` will automatically trigger the integration tests:
-   ```cmd
-   venv\Scripts\pytest
-   ```
+The test runner dynamically detects the state of your infrastructure:
+* **Unit Tests Only (Offline)**: If the Docker Compose stack is not running, the integration tests will be skipped automatically, and only unit tests (which run in memory with mocked DB sessions) will run.
+* **Full Test Suite (Including Integration)**: To run both unit and live database/API integration tests, spin up the Docker stack first:
+  1. Start the stack:
+     ```cmd
+     docker-compose up -d
+     ```
+  2. Run the tests:
+     ```cmd
+     venv\Scripts\pytest
+     ```
 
 ---
 
